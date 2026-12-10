@@ -160,7 +160,14 @@ void SoundManager::Init() {
     want.samples = 4096;
 #else
     want.freq     = 16000;
+#if defined(FRUIT_PLATFORM_WEBOS)
+    // Port specific: 256 samples @16kHz = 16ms with allowed_changes=0 makes
+    // SDL resample on its own thread, and that tight deadline risks underruns
+    // on webOS TV. Use 1024 (64ms) like the web build. To be validated on device.
+    want.samples  = 1024;
+#else
     want.samples  = 256;
+#endif
 #endif
     want.callback = SoundManager::AudioCallback;
     want.userdata = this;
@@ -452,29 +459,10 @@ void SoundManager::AudioCallback(void* userdata, uint8_t* stream, int len) {
         Voice& v = self->m_Voices[vi];
         if (v.id == 0 || !v.playing || !v.buf) continue;
 
-        int16_t* src = v.buf->samples;
-        int total    = v.buf->sampleCount;
         // Linear gain from the raw volume byte; the SFX category mute forces 0.
         const float voiceVol = s_SFXMuted ? 0.0f : (float)v.volume * (1.0f / 255.0f);
 
-        for (int s = 0; s < nSamples; ) {
-            if (v.cursor >= total) {
-                if (v.buf->loop) {
-                    // Rewind to loopStart, not 0. Matches binary's
-                    // MAMAudioThread::FillBuffer @ 0x0022f7f0.
-                    v.cursor = v.buf->loopStart;
-                } else {
-                    v.id      = 0;
-                    v.playing = false;
-                    break;
-                }
-            }
-            if (voiceVol > 0.0f && s < mixSamples) {
-                s_MixAccum[s] += (int32_t)((float)src[v.cursor] * voiceVol);
-            }
-            v.cursor++;
-            s++;
-        }
+        MixVoiceChunked(v, nSamples, mixSamples, voiceVol, s_MixAccum);
     }
 
     // Mix music voice.
@@ -488,28 +476,8 @@ void SoundManager::AudioCallback(void* userdata, uint8_t* stream, int len) {
     {
         Voice& mv = self->m_MusicVoice;
         if (mv.id != 0 && mv.playing && mv.buf) {
-            int16_t* src = mv.buf->samples;
-            int total    = mv.buf->sampleCount;
-            bool muted   = s_MusicMuted;
-            const float musicVol = s_MusicVolume;   // 0.0..1.0; 1.0 = passthrough.
-
-            for (int s = 0; s < nSamples; ) {
-                if (mv.cursor >= total) {
-                    if (mv.buf->loop) {
-                        mv.cursor = mv.buf->loopStart;
-                    } else {
-                        mv.id      = 0;
-                        mv.playing = false;
-                        break;
-                    }
-                }
-                if (!muted && musicVol > 0.0f && s < mixSamples) {
-                    int32_t scaled = (int32_t)((float)src[mv.cursor] * musicVol);
-                    s_MixAccum[s] += scaled;
-                }
-                mv.cursor++;
-                s++;
-            }
+            const float musicVol = s_MusicMuted ? 0.0f : s_MusicVolume;   // 0.0..1.0; 1.0 = passthrough.
+            MixVoiceChunked(mv, nSamples, mixSamples, musicVol, s_MixAccum);
         }
     }
 
@@ -590,6 +558,7 @@ uint32_t SoundManager::SFXPlay(const char* name, MortarSound* sound) {
         std::map<uint32_t, SoundBuffer*>::iterator it = m_SoundCache.find(hash);
         if (it != m_SoundCache.end()) {
             buf = it->second;
+            if (!buf) return 0;  // null entry: a prior SongPlay load failed
         } else {
             buf = LoadSound(name);
             if (!buf) return 0;
@@ -724,31 +693,29 @@ void SoundManager::SFXSetVolume(uint32_t handle, uint8_t vol) {
         OSD_AppendToLast(suffix);
     }
 
-    SDL_LockAudioDevice(m_AudioDevice);
+    // Port specific: lock-free single atomic byte store (fade ramps call this
+    // every frame). Only the game thread allocates voices, so a voice freed by
+    // the callback between lookup and store just gets a dead write that
+    // SFXPlay resets to 255.
     Voice* v = FindVoice(handle);
     if (v) {
         v->volume = vol;
     }
-    SDL_UnlockAudioDevice(m_AudioDevice);
 }
 
 // Query active/paused state of a voice by handle (no voice table mutation)
 bool SoundManager::SFXIsActive(uint32_t handle) {
     if (!m_AudioDevice || handle == 0) return false;
-    SDL_LockAudioDevice(m_AudioDevice);
+    // Port specific: lock-free (id/playing are atomic; see Voice). Called per
+    // GameSound slot per frame, so avoid SDL_LockAudioDevice churn.
     Voice* v = FindVoice(handle);
-    bool active = (v != nullptr && v->id != 0 && v->playing);
-    SDL_UnlockAudioDevice(m_AudioDevice);
-    return active;
+    return (v != nullptr && v->id != 0 && v->playing);
 }
 
 bool SoundManager::SFXIsPaused(uint32_t handle) {
     if (!m_AudioDevice || handle == 0) return false;
-    SDL_LockAudioDevice(m_AudioDevice);
-    Voice* v = FindVoice(handle);
-    bool paused = (v != nullptr && v->id != 0 && !v->playing);
-    SDL_UnlockAudioDevice(m_AudioDevice);
-    return paused;
+    Voice* v = FindVoice(handle);   // lock-free, see SFXIsActive
+    return (v != nullptr && v->id != 0 && !v->playing);
 }
 
 // Pause all SFX voices -- vtable +0x08
@@ -772,14 +739,29 @@ void SoundManager::SFXUnpauseAll() {
 }
 
 // Interruption (phone call / OS focus loss) -- vtable +0x10/+0x14/+0x18
+// v1.6.1 SoundManager::BeginInterruption @0x00230ed0 / EndInterruption
+// @0x00230ed4: empty bodies (bx lr).
 void SoundManager::BeginInterruption() {
-    m_Interrupted = true;
-    SFXPauseAll();
 }
 
 void SoundManager::EndInterruption() {
-    m_Interrupted = false;
-    SFXUnpauseAll();
+}
+
+// Port specific: analogue of v1.6.1 MAMAudioController::StopAudioSubsystem /
+// StartAudioSubsystem (FruitNinja::OnBackground @0x001ef660 / OnForeground
+// @0x001ef6dc). Pausing the device freezes the mixer; voice cursors and
+// playing flags are untouched so resume restores exactly what was playing.
+void SoundManager::StopAudioSubsystem() {
+    if (!m_AudioDevice) return;
+    SDL_PauseAudioDevice(m_AudioDevice, 1);
+}
+
+// DIFFERS: original = start only if a SettingInfo bool is false (v1.6.1
+// FruitNinja::OnForeground @0x001ef6dc); the bool is not RE'd, so start
+// unconditionally so the device is never left paused.
+void SoundManager::StartAudioSubsystem() {
+    if (!m_AudioDevice) return;
+    SDL_PauseAudioDevice(m_AudioDevice, 0);
 }
 
 bool SoundManager::IsInterrupted() { return m_Interrupted; }
@@ -810,7 +792,24 @@ void SoundManager::SongPlay(const char* name) {
         if (lower[i] >= 'A' && lower[i] <= 'Z') lower[i] = (char)(lower[i] + ('a' - 'A'));
     }
 
-    SoundBuffer* buf = LoadSound(lower.c_str());
+    // v1.6.1 SongPlay @0x002307a0: a live song (+0x34 != 0) is stopped first
+    // (SongStop @0x00230598); the old buffer stays cached, never freed.
+    if (m_MusicVoice.id != 0) SongStop();
+
+    // v1.6.1 Mortar::GetSound @0x00230654: StringHash(name) lookup in the
+    // sound cache; miss -> LoadSound + insert. Songs are never reloaded.
+    // Port specific: a failed load is cached as a null entry so a missing
+    // asset (e.g. "background") does not re-hit the filesystem every call;
+    // the binary's GetSound retries. SFXPlay treats a null entry as a miss-drop.
+    uint32_t hash = StringHash(lower.c_str());
+    SoundBuffer* buf = nullptr;
+    std::map<uint32_t, SoundBuffer*>::iterator cit = m_SoundCache.find(hash);
+    if (cit != m_SoundCache.end()) {
+        buf = cit->second;
+    } else {
+        buf = LoadSound(lower.c_str());
+        m_SoundCache[hash] = buf;
+    }
     if (!buf) {
         // background.caf isn't shipped -- silent fallthrough so caller-side
         // music attempts don't crash.

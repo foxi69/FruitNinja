@@ -307,6 +307,15 @@ target_include_directories(test_transition PRIVATE
 add_test(NAME transition COMMAND test_transition)
 set_tests_properties(transition PROPERTIES TIMEOUT 60)
 
+# Math sin LUT (v1.6.1 @0x0029b894) + Math::SinIdx/CosIdx bit-exact pins. Pure CPU.
+add_executable(test_sintable test_sintable.cpp)
+target_link_libraries(test_sintable PRIVATE mortar_engine)
+target_include_directories(test_sintable PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/engine
+)
+add_test(NAME sintable COMMAND test_sintable)
+set_tests_properties(sintable PROPERTIES TIMEOUT 30)
+
 # --- #228 engine low-level leaf coverage (pure-CPU, no GPU/audio/IO) ---
 # StringHash: Jenkins lookup3 + case-fold; assert known binary DAT hash constants.
 add_executable(test_stringhash test_stringhash.cpp)
@@ -509,6 +518,15 @@ target_include_directories(test_delegate PRIVATE
     ${CMAKE_SOURCE_DIR}/src/engine
 )
 add_test(NAME delegate COMMAND test_delegate)
+
+# SoundManager mixer core (MixVoiceChunked) bit-identical to the original
+# per-sample loop. Header-only; no SDL / audio device.
+add_executable(test_sound_mix test_sound_mix.cpp)
+target_include_directories(test_sound_mix PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/engine
+)
+add_test(NAME sound_mix COMMAND test_sound_mix)
 
 # Mortar::Event multicast -- subscribe/fire/unsubscribe correctness.
 # High-fan-in infra: ComboModifier, ExplodyFruitModifier, TimeSinkModifier,
@@ -1607,6 +1625,11 @@ set_tests_properties(screenshot_slash_texture PROPERTIES TIMEOUT 60
 fn_add_game_test(test_superfruit_finale_tick test_superfruit_finale_tick.cpp)
 add_test(NAME superfruit_finale_tick COMMAND test_superfruit_finale_tick)
 set_tests_properties(superfruit_finale_tick PROPERTIES TIMEOUT 120)
+
+# Gameplay frame-time benchmark. Built only -- intentionally NO add_test, so it
+# never runs under ctest. Run from the repo root:
+#   <bindir>/tests/bench_gameplay --mode=arcade --frames=1800 --out=tmp/bench/run.json
+fn_add_game_test(bench_gameplay bench_gameplay.cpp)
 
 # ---------------------------------------------------------------------------
 # build_freshness input: the set of test executables that link fruit-ninja-game.
